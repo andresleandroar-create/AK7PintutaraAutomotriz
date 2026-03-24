@@ -1,0 +1,781 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, 
+  signInAnonymously, 
+  signInWithCustomToken, 
+  onAuthStateChanged 
+} from 'firebase/auth';
+import { 
+  getFirestore, 
+  collection, 
+  addDoc, 
+  onSnapshot, 
+  query, 
+  doc,
+  updateDoc,
+  deleteDoc
+} from 'firebase/firestore';
+import { 
+  Car, Palette, ShieldCheck, LayoutDashboard, PlusCircle, 
+  Smartphone, Sparkles, Loader2, Send, ChevronLeft, 
+  MapPin, Wrench, Droplets, Layers, Image as ImageIcon,
+  CheckCircle, MessageSquare, LogIn, Lock, Trash2, Calendar,
+  User, Info, DollarSign, Bell, Check, X, Search, Clock, BarChart3
+} from 'lucide-react';
+
+// --- CONFIGURACIÓN DE FIREBASE ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'ak7-pintura-automotriz';
+
+// --- CONFIGURACIÓN GEMINI ---
+const apiKey = ""; 
+
+async function callGemini(prompt, systemInstruction = "") {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+  const payload = {
+    contents: [{ parts: [{ text: prompt }] }],
+    systemInstruction: { parts: [{ text: systemInstruction }] }
+  };
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const result = await response.json();
+    return result.candidates?.[0]?.content?.parts?.[0]?.text || "No hay respuesta.";
+  } catch (e) { return "Error de conexión."; }
+}
+
+// --- CONSTANTES DE NEGOCIO ---
+const WHATSAPP_NUMBER = "50683018453";
+const LOGO_URL = "https://leandroaguirre.com/assets/AK7%20pintura%20automotrizB.png"; 
+
+const SERVICES = [
+  { id: 'paint', name: 'Pintura Automotriz', icon: Droplets, color: 'from-blue-700 to-indigo-950' },
+  { id: 'detail', name: 'Detailing Profesional', icon: ShieldCheck, color: 'from-orange-600 to-red-900' },
+  { id: 'wrap', name: 'Wrapping Vehicular', icon: Layers, color: 'from-slate-800 to-slate-950' }
+];
+
+const PAINT_TIERS = [
+  { id: 'yesky', name: 'YESKY', type: 'Económica', desc: 'Restauración económica de color original' },
+  { id: 'innocolor', name: 'INNOCOLOR', type: 'Intermedia', desc: 'Excelente igualación de color' },
+  { id: 'besa', name: 'BESA', type: 'Premium', desc: 'Pigmentos europeos de alta precisión' },
+  { id: 'dial', name: 'POLIMÉRICOS DIAL', type: 'Lujo', desc: 'Brillo profundo tipo Show Car y efectos Custom' }
+];
+
+const DETAILING_OPTIONS = [
+  { id: 'clean', name: 'Limpieza', desc: 'Limpieza profunda detallada' },
+  { id: 'polish', name: 'Pulido', desc: 'Corrección de pintura y brillo' },
+  { id: 'ceramic', name: 'Cerámico', desc: 'Protección Nano-Cerámica de larga duración' }
+];
+
+const WRAPPING_OPTIONS = [
+  { id: 'automotive', name: 'Acabado Automotriz', desc: 'Vinilo con apariencia de pintura real' },
+  { id: 'no_finish', name: 'Sin Acabado (Temporal)', desc: 'Protección o cambio básico temporal' }
+];
+
+const TIME_SLOTS = ["08:00 AM", "10:00 AM", "01:00 PM", "03:00 PM"];
+
+// --- UTILIDADES ---
+const generateId = () => `AK7-${Math.random().toString(36).substr(2, 4).toUpperCase()}`;
+
+const getTimeRemaining = (targetDate, targetSlot) => {
+  try {
+    const match = targetSlot.match(/(\d+):(\d+) (\w+)/);
+    if(!match) return "Pendiente";
+    const [hour, minute, period] = match.slice(1);
+    let h = parseInt(hour);
+    if (period === "PM" && h < 12) h += 12;
+    if (period === "AM" && h === 12) h = 0;
+    
+    const appointmentDate = new Date(`${targetDate}T${h.toString().padStart(2, '0')}:${minute}:00`);
+    const now = new Date();
+    const diff = appointmentDate - now;
+    
+    if (diff <= 0) return "Cita en curso o pasada";
+    
+    const days = Math.floor(diff / (1000 * 60 * 60 * 24));
+    const hours = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
+    const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
+    
+    return `${days}d ${hours}h ${minutes}m restantes`;
+  } catch (e) { return "Calculando..."; }
+};
+
+// --- COMPONENTE PRINCIPAL ---
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [view, setView] = useState('landing'); 
+  const [step, setStep] = useState(1);
+  const [appointments, setAppointments] = useState([]);
+  const [adminPass, setAdminPass] = useState("");
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  
+  const [searchId, setSearchId] = useState("");
+  const [foundAppt, setFoundAppt] = useState(null);
+
+  const [booking, setBooking] = useState({
+    id: '',
+    service: null,
+    tier: null,
+    clientName: '',
+    clientPhone: '',
+    carBrand: '',
+    carModel: '',
+    carYear: '',
+    date: '',
+    slot: ''
+  });
+
+  const [aiInput, setAiInput] = useState("");
+  const [aiResponse, setAiResponse] = useState("");
+  const [isAiLoading, setIsAiLoading] = useState(false);
+  const [generatedImg, setGeneratedImg] = useState(null);
+
+  // Estado para modal de confirmación personalizado
+  const [modal, setModal] = useState({ isOpen: false, title: '', message: '', onConfirm: null });
+
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else { await signInAnonymously(auth); }
+      } catch (e) { console.error(e); }
+    };
+    initAuth();
+    const unsub = onAuthStateChanged(auth, setUser);
+    return () => unsub();
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    const q = query(collection(db, 'artifacts', appId, 'public', 'data', 'appointments'));
+    const unsub = onSnapshot(q, (snapshot) => {
+      const docs = snapshot.docs.map(d => ({ docId: d.id, ...d.data() }));
+      setAppointments(docs.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)));
+    });
+    return () => unsub();
+  }, [user]);
+
+  // --- ESTADÍSTICAS ---
+  const stats = useMemo(() => {
+    const now = Date.now();
+    const last7 = now - (7 * 24 * 60 * 60 * 1000);
+    const last30 = now - (30 * 24 * 60 * 60 * 1000);
+
+    const byService = appointments.reduce((acc, a) => {
+      acc[a.serviceName] = (acc[a.serviceName] || 0) + 1;
+      return acc;
+    }, {});
+
+    const totalCitas = appointments.length || 1;
+
+    return {
+      total: appointments.length,
+      week: appointments.filter(a => a.timestamp > last7).length,
+      month: appointments.filter(a => a.timestamp > last30).length,
+      byService,
+      totalCitas
+    };
+  }, [appointments]);
+
+  // --- LÓGICA DE IA ---
+  const handleAiConsult = async () => {
+    if (!aiInput.trim()) return;
+    setIsAiLoading(true);
+    const res = await callGemini(aiInput, "Eres el asesor experto de AK7 Pintura Automotriz. Recomienda servicios técnicos de pintura, detailing o wrapping.");
+    setAiResponse(res);
+    setIsAiLoading(false);
+  };
+
+  const generateColorSample = async () => {
+    if (!aiInput) return;
+    setIsAiLoading(true);
+    try {
+      const imagePrompt = `Una pieza de muestra curva y brillante en el centro sobre un fondo claro/blanco. En la base de la imagen, una etiqueta blanca con el texto en formato 'AK7 - ${aiInput.toUpperCase()}' en color negro y, justo debajo del texto, una franja rectangular ancha que muestre el color sólido y la textura de la pintura automotriz de alta gama.`;
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/imagen-4.0-generate-001:predict?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instances: { prompt: imagePrompt }, parameters: { sampleCount: 1 } })
+      });
+      const data = await res.json();
+      if (data.predictions?.[0]?.bytesBase64Encoded) {
+        setGeneratedImg(`data:image/png;base64,${data.predictions[0].bytesBase64Encoded}`);
+      }
+    } catch (e) { console.error(e); }
+    finally { setIsAiLoading(false); }
+  };
+
+  // --- LÓGICA DE BÚSQUEDA ---
+  const handleSearchCita = () => {
+    const found = appointments.find(a => a.id === searchId.trim().toUpperCase());
+    if (found) {
+      setFoundAppt(found);
+      setView('client-status');
+    } else {
+      setError("ID no encontrado.");
+      setTimeout(() => setError(""), 3000);
+    }
+  };
+
+  // --- LÓGICA DE RESERVA ---
+  const saveAppointment = async () => {
+    if (!user) return;
+    setLoading(true);
+    const newId = generateId();
+    try {
+      const data = {
+        id: newId,
+        clientName: booking.clientName,
+        clientPhone: booking.clientPhone,
+        carBrand: booking.carBrand,
+        carModel: booking.carModel,
+        carYear: booking.carYear,
+        date: booking.date,
+        slot: booking.slot,
+        timestamp: Date.now(),
+        status: 'PENDIENTE',
+        serviceId: booking.service.id,
+        serviceName: booking.service.name,
+        tierName: booking.tier?.name || 'Estándar'
+      };
+      
+      await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'appointments'), data);
+      
+      const waText = `*AK7 - NUEVA SOLICITUD*%0A%0A*ID:* ${newId}%0A*Cliente:* ${booking.clientName}%0A*Vehículo:* ${booking.carBrand} ${booking.carModel}%0A*Servicio:* ${booking.service.name}%0A*Sub-servicio:* ${data.tierName}%0A*Cita:* ${booking.date} a las ${booking.slot}`;
+      
+      window.open(`https://wa.me/${WHATSAPP_NUMBER}?text=${waText}`, '_blank');
+      setBooking(prev => ({ ...prev, id: newId }));
+      setStep(6);
+    } catch (e) { setError("Error al procesar."); }
+    finally { setLoading(false); }
+  };
+
+  // --- ACCIONES ADMIN ---
+  const acceptAppointment = async (appt) => {
+    try {
+      const ref = doc(db, 'artifacts', appId, 'public', 'data', 'appointments', appt.docId);
+      await updateDoc(ref, { status: 'ACEPTADA' });
+      const text = `*CONFIRMACIÓN AK7*%0A%0AHola ${appt.clientName}, tu cita con ID *${appt.id}* para el día *${appt.date}* a las *${appt.slot}* ha sido *ACEPTADA*. Te esperamos en Hojancha.`;
+      window.open(`https://wa.me/${appt.clientPhone}?text=${text}`, '_blank');
+    } catch (e) { console.error("Error aceptando:", e); }
+  };
+
+  const sendReminder = (appt) => {
+    const text = `*RECORDATORIO AK7*%0A%0AHola ${appt.clientName}, te recordamos tu cita agendada para el día *${appt.date}* a las *${appt.slot}* (ID: ${appt.id}). ¡Saludos!`;
+    window.open(`https://wa.me/${appt.clientPhone}?text=${text}`, '_blank');
+  };
+
+  const cancelAppointmentAdmin = (appt) => {
+    setModal({
+      isOpen: true,
+      title: '¿Cancelar y Eliminar?',
+      message: `Esta acción notificará a ${appt.clientName} y borrará el registro de la base de datos permanentemente.`,
+      onConfirm: async () => {
+        try {
+          const text = `*AVISO AK7*%0A%0AHola ${appt.clientName}, te informamos que tu cita con ID *${appt.id}* ha sido cancelada. Contáctanos para más información.`;
+          window.open(`https://wa.me/${appt.clientPhone}?text=${text}`, '_blank');
+          const ref = doc(db, 'artifacts', appId, 'public', 'data', 'appointments', appt.docId);
+          await deleteDoc(ref);
+        } catch (e) { console.error("Error cancelando admin:", e); }
+      }
+    });
+  };
+
+  // --- ACCIÓN CLIENTE ---
+  const cancelMyAppointment = (appt) => {
+    setModal({
+      isOpen: true,
+      title: '¿Cancelar tu cita?',
+      message: 'Esta acción no se puede deshacer y liberará tu espacio en nuestra agenda.',
+      onConfirm: async () => {
+        try {
+          const text = `*SOLICITUD DE CANCELACIÓN (CLIENTE)*%0A%0AHe cancelado mi cita con ID: ${appt.id}.%0ACliente: ${appt.clientName}.`;
+          window.open(`https://wa.me/${WHATSAPP_NUMBER}?text=${text}`, '_blank');
+          const ref = doc(db, 'artifacts', appId, 'public', 'data', 'appointments', appt.docId);
+          await deleteDoc(ref);
+          resetFlow();
+        } catch (e) { console.error("Error cancelando cliente:", e); }
+      }
+    });
+  };
+
+  const handleAdminLogin = () => {
+    if (adminPass === "AK7ADMIN") { setView('admin-dash'); setError(""); }
+    else { setError("PIN incorrecto."); }
+  };
+
+  const resetFlow = () => {
+    setStep(1); setFoundAppt(null); setSearchId("");
+    setBooking({ id: '', service: null, tier: null, clientName: '', clientPhone: '', carBrand: '', carModel: '', carYear: '', date: '', slot: '' });
+    setAiInput(""); setAiResponse(""); setGeneratedImg(null); setView('landing');
+  };
+
+  const getTakenSlots = (date) => appointments.filter(a => a.date === date).map(a => a.slot);
+  const getMinDate = () => new Date().toISOString().split('T')[0];
+  const getMaxDate = () => {
+    const d = new Date();
+    d.setMonth(d.getMonth() + 1);
+    return d.toISOString().split('T')[0];
+  };
+
+  // --- MODAL PERSONALIZADO (REEMPLAZO DE WINDOW.CONFIRM) ---
+  const ConfirmModal = () => {
+    if (!modal.isOpen) return null;
+    return (
+      <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 backdrop-blur-md p-6">
+        <div className="bg-slate-900 border border-red-500/30 p-8 rounded-[2.5rem] w-full max-w-sm shadow-2xl shadow-red-900/20 text-center space-y-6 animate-in zoom-in-95 duration-300">
+          <div className="w-16 h-16 bg-red-500/10 text-red-500 rounded-full flex items-center justify-center mx-auto mb-2">
+            <Trash2 size={32} />
+          </div>
+          <h3 className="text-2xl font-black uppercase text-white tracking-tighter">{modal.title}</h3>
+          <p className="text-slate-400 text-xs font-bold uppercase tracking-widest leading-relaxed">{modal.message}</p>
+          <div className="flex gap-3 pt-4">
+            <button onClick={() => setModal({ isOpen: false, title: '', message: '', onConfirm: null })} className="flex-1 p-4 bg-slate-800 rounded-2xl font-black uppercase tracking-widest text-[10px] text-white hover:bg-slate-700 transition-all active:scale-95">
+              Regresar
+            </button>
+            <button onClick={() => { modal.onConfirm(); setModal({ isOpen: false, title: '', message: '', onConfirm: null }); }} className="flex-1 p-4 bg-red-600 rounded-2xl font-black uppercase tracking-widest text-[10px] text-white hover:bg-red-500 transition-all shadow-lg shadow-red-600/20 active:scale-95">
+              Sí, Cancelar
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  // --- VISTAS ---
+
+  if (view === 'landing') {
+    return (
+      <div className="min-h-screen bg-slate-950 text-white flex flex-col items-center justify-center p-6 text-center space-y-10 relative overflow-hidden font-sans">
+        <div className="absolute top-[-10%] left-[-10%] w-[60%] h-[60%] bg-blue-600/10 blur-[120px] rounded-full animate-pulse" />
+        <div className="absolute bottom-[-10%] right-[-10%] w-[60%] h-[60%] bg-orange-600/10 blur-[120px] rounded-full" />
+        
+        <div className="relative z-10 flex flex-col items-center">
+          <img src={LOGO_URL} alt="AK7" className="h-40 object-contain drop-shadow-[0_0_20px_rgba(255,255,255,0.1)] mb-6" />
+          <p className="text-[10px] uppercase tracking-[0.8em] font-black text-blue-500">Pintura y Detallado</p>
+          <h2 className="text-3xl md:text-5xl font-black uppercase italic tracking-tighter mt-4 leading-none text-white drop-shadow-lg">
+            RESTAURACIÓN <br/>
+            <span className="text-transparent bg-clip-text bg-gradient-to-r from-orange-500 via-red-600 to-orange-400">DE COLOR PROFESIONAL</span>
+          </h2>
+        </div>
+
+        <div className="relative z-10 w-full max-w-sm space-y-4">
+          <button 
+            onClick={() => { setView('booking'); setStep(1); }}
+            className="w-full bg-blue-600 hover:bg-blue-500 py-5 rounded-2xl font-black uppercase tracking-widest text-xs shadow-2xl transition-all flex items-center justify-center gap-3 active:scale-95 shadow-blue-500/20"
+          >
+            <PlusCircle size={20} /> Agendar Cita
+          </button>
+          
+          <div className="bg-slate-900 border border-white/10 p-5 rounded-[2rem] space-y-4 backdrop-blur-md">
+            <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Consultar Estado de Cita</p>
+            <div className="flex gap-2">
+              <input 
+                placeholder="EJ: AK7-A1B2" 
+                value={searchId}
+                onChange={(e) => setSearchId(e.target.value)}
+                className="flex-grow bg-slate-950 border border-white/20 p-3 rounded-xl text-sm outline-none focus:border-blue-500 uppercase font-bold text-center text-white"
+              />
+              <button onClick={handleSearchCita} className="bg-orange-600 p-3 rounded-xl hover:bg-orange-500 transition-transform active:scale-90">
+                <Search size={20} />
+              </button>
+            </div>
+            {error && <p className="text-red-500 text-[9px] font-bold uppercase">{error}</p>}
+          </div>
+
+          <button onClick={() => setView('admin-login')} className="text-slate-600 hover:text-white text-[9px] font-black uppercase tracking-[0.3em] mt-6 transition-colors">Panel Técnico</button>
+        </div>
+      </div>
+    );
+  }
+
+  if (view === 'client-status') {
+    return (
+      <div className="min-h-screen bg-slate-950 text-white p-6 flex flex-col items-center justify-center relative">
+        <ConfirmModal />
+        <div className="w-full max-w-md bg-slate-900 border border-white/10 rounded-[3rem] p-8 space-y-8 shadow-2xl relative overflow-hidden">
+          <header className="flex justify-between items-center">
+            <button onClick={resetFlow} className="text-slate-500 hover:text-white"><ChevronLeft size={28}/></button>
+            <img src={LOGO_URL} className="h-8 object-contain" />
+          </header>
+
+          <div className="text-center space-y-4">
+            <div className="px-4 py-2 bg-blue-600/10 border border-blue-500/20 inline-block rounded-full font-black text-blue-400 tracking-widest text-xs uppercase">
+              ID: {foundAppt.id}
+            </div>
+            <h2 className="text-3xl font-black uppercase text-white tracking-tighter">{foundAppt.clientName}</h2>
+          </div>
+
+          <div className="bg-slate-950 p-6 rounded-3xl border border-white/5 space-y-6">
+            <div className="flex justify-between items-center border-b border-white/5 pb-4">
+              <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Estado</span>
+              <span className={`px-4 py-1.5 rounded-full text-[10px] font-black uppercase ${foundAppt.status === 'ACEPTADA' ? 'bg-green-500 text-white' : 'bg-orange-500 text-white'}`}>
+                {foundAppt.status}
+              </span>
+            </div>
+            <div className="space-y-1 text-center md:text-left">
+               <p className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Vehículo</p>
+               <p className="text-sm font-bold text-white uppercase">{foundAppt.carBrand} {foundAppt.carModel} ({foundAppt.carYear})</p>
+            </div>
+            <div className="space-y-1 text-center md:text-left">
+               <p className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Servicio</p>
+               <p className="text-sm font-bold text-orange-500 uppercase">{foundAppt.serviceName} • {foundAppt.tierName}</p>
+            </div>
+            <div className="pt-4 border-t border-white/5 text-center">
+              <span className="text-[10px] font-black text-slate-500 uppercase block mb-2 tracking-[0.2em]">Agenda Confirmada</span>
+              <span className="text-lg font-black text-blue-400">{foundAppt.date} @ {foundAppt.slot}</span>
+              <p className="text-[10px] font-bold text-slate-600 mt-2 italic">{getTimeRemaining(foundAppt.date, foundAppt.slot)}</p>
+            </div>
+          </div>
+
+          <div className="grid gap-3 pt-4">
+            <button onClick={() => cancelMyAppointment(foundAppt)} className="w-full bg-red-950/20 border border-red-500/20 text-red-500 p-4 rounded-2xl text-[10px] font-black uppercase tracking-widest hover:bg-red-900/40 transition-all active:scale-95">
+              Cancelar Cita
+            </button>
+            <button onClick={resetFlow} className="w-full bg-white/5 p-4 rounded-2xl text-[10px] font-black uppercase tracking-widest border border-white/10 hover:bg-white/10 transition-all active:scale-95">Regresar</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (view === 'booking') {
+    return (
+      <div className="min-h-screen bg-slate-950 text-white p-4 font-sans flex flex-col items-center">
+        <div className="w-full max-w-xl space-y-6">
+          <header className="flex justify-between items-center py-6">
+            <img src={LOGO_URL} className="h-10 object-contain" />
+            <div className="flex gap-2">
+               {[1,2,3,4,5].map(i => <div key={i} className={`h-1.5 w-6 rounded-full transition-all duration-500 ${step >= i ? 'bg-orange-500 shadow-[0_0_10px_rgba(249,115,22,0.4)]' : 'bg-slate-800'}`}/>)}
+            </div>
+            <button onClick={resetFlow} className="text-slate-500 uppercase text-[10px] font-black tracking-widest hover:text-white transition-colors"><ChevronLeft size={16}/> Salir</button>
+          </header>
+
+          <div className="bg-slate-900 border border-white/10 rounded-[3rem] shadow-2xl min-h-[580px] relative overflow-hidden">
+            {step === 1 && (
+              <div className="p-8 space-y-8 animate-in fade-in slide-in-from-bottom-6">
+                <div className="bg-slate-950 p-6 rounded-3xl border border-blue-500/30 shadow-inner">
+                  <p className="text-[10px] font-black text-blue-400 uppercase tracking-widest mb-3 flex items-center gap-2"><Sparkles size={14}/> Asesor Inteligente</p>
+                  <div className="flex gap-2">
+                    <input value={aiInput} onChange={(e)=>setAiInput(e.target.value)} className="flex-grow bg-slate-900 border border-white/10 p-3 rounded-xl text-sm text-white focus:border-blue-500 outline-none" placeholder="¿Qué necesita tu auto?"/>
+                    <button onClick={handleAiConsult} disabled={isAiLoading} className="bg-blue-600 p-3 rounded-xl hover:bg-blue-500 transition-all active:scale-95">
+                      {isAiLoading ? <Loader2 className="animate-spin" size={18}/> : <Send size={18}/>}
+                    </button>
+                  </div>
+                  {aiResponse && (
+                    <div className="mt-3 p-3 bg-slate-900 rounded-xl border border-white/5 animate-in fade-in">
+                      <p className="text-[10px] text-slate-400 leading-relaxed italic">{aiResponse}</p>
+                      <button onClick={generateColorSample} className="mt-2 text-[9px] font-black text-orange-500 uppercase hover:underline flex items-center gap-1"><ImageIcon size={12}/> Ver Muestra Color IA</button>
+                    </div>
+                  )}
+                  {generatedImg && <img src={generatedImg} className="mt-4 rounded-xl border-2 border-orange-500/30 shadow-2xl animate-in zoom-in-95 w-full"/>}
+                </div>
+
+                <h3 className="text-xl font-black italic uppercase text-white tracking-tight">Elige el servicio</h3>
+                <div className="grid gap-3">
+                  {SERVICES.map(s => (
+                    <button 
+                      key={s.id} 
+                      onClick={()=>{ setBooking({...booking, service: s}); setStep(2); }} 
+                      className={`p-6 bg-slate-950 border border-white/10 rounded-[2rem] hover:border-orange-500 transition-all flex items-center gap-6 group shadow-xl active:scale-95`}
+                    >
+                      <div className="text-orange-500 group-hover:scale-110 transition-transform"><s.icon size={28} /></div>
+                      <span className="font-black uppercase tracking-widest text-sm text-white">{s.name}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {step === 2 && (
+              <div className="p-8 space-y-6 animate-in slide-in-from-right-6">
+                <h3 className="text-xl font-black italic uppercase text-blue-400">Opciones de proceso</h3>
+                <div className="grid gap-4">
+                  {(booking.service.id === 'paint' ? PAINT_TIERS : 
+                    booking.service.id === 'detail' ? DETAILING_OPTIONS : WRAPPING_OPTIONS).map(opt => (
+                    <button 
+                      key={opt.id} 
+                      onClick={()=>{ setBooking({...booking, tier: opt}); setStep(3); }} 
+                      className={`p-6 bg-slate-950 border-2 border-white/5 rounded-3xl hover:border-blue-500 text-left transition-all active:scale-95 group shadow-xl`}
+                    >
+                      <p className="font-black text-blue-400 uppercase text-sm tracking-widest">{opt.name}</p>
+                      <p className="text-[10px] text-slate-500 group-hover:text-white/80 transition-colors mt-1">{opt.desc}</p>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {step === 3 && (
+              <div className="p-8 space-y-6 animate-in slide-in-from-right-6">
+                <h3 className="text-xl font-black italic uppercase text-orange-500">Datos del Cliente</h3>
+                <div className="space-y-4">
+                  <input placeholder="Nombre Completo" value={booking.clientName} onChange={(e)=>setBooking({...booking, clientName: e.target.value})} className="w-full bg-slate-950 p-4 rounded-2xl border border-white/10 outline-none focus:border-blue-500 font-bold text-white"/>
+                  <input placeholder="WhatsApp" type="tel" value={booking.clientPhone} onChange={(e)=>setBooking({...booking, clientPhone: e.target.value})} className="w-full bg-slate-950 p-4 rounded-2xl border border-white/10 outline-none focus:border-blue-500 font-bold text-white"/>
+                  <div className="grid grid-cols-2 gap-4">
+                    <input placeholder="Marca" value={booking.carBrand} onChange={(e)=>setBooking({...booking, carBrand: e.target.value})} className="w-full bg-slate-950 p-4 rounded-2xl border border-white/10 outline-none font-bold text-white"/>
+                    <input placeholder="Modelo" value={booking.carModel} onChange={(e)=>setBooking({...booking, carModel: e.target.value})} className="w-full bg-slate-950 p-4 rounded-2xl border border-white/10 outline-none font-bold text-white"/>
+                  </div>
+                  <input placeholder="Año" type="number" value={booking.carYear} onChange={(e)=>setBooking({...booking, carYear: e.target.value})} className="w-full bg-slate-950 p-4 rounded-2xl border border-white/10 outline-none font-bold text-white"/>
+                  <button onClick={()=>setStep(4)} disabled={!booking.clientName || !booking.clientPhone || !booking.carBrand} className="w-full bg-blue-600 p-5 rounded-2xl font-black uppercase text-xs tracking-[0.2em] shadow-xl active:scale-95 transition-all mt-4 disabled:opacity-30">Continuar</button>
+                </div>
+              </div>
+            )}
+
+            {step === 4 && (
+              <div className="p-8 space-y-6 animate-in slide-in-from-right-6">
+                <h3 className="text-xl font-black italic uppercase text-blue-400">Fecha de Ingreso</h3>
+                <input 
+                  type="date" 
+                  min={getMinDate()} 
+                  max={getMaxDate()}
+                  value={booking.date} 
+                  onChange={(e)=>setBooking({...booking, date: e.target.value})} 
+                  className="w-full bg-slate-950 p-5 rounded-2xl border border-white/10 font-black outline-none text-orange-500 shadow-inner uppercase"
+                />
+                <div className="space-y-3">
+                  <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest ml-1">Slots Disponibles</label>
+                  <div className="grid grid-cols-2 gap-3">
+                    {TIME_SLOTS.map(time => {
+                      const isTaken = booking.date ? getTakenSlots(booking.date).includes(time) : false;
+                      return (
+                        <button 
+                          key={time} 
+                          disabled={isTaken || !booking.date}
+                          onClick={()=>{ setBooking({...booking, slot: time}); setStep(5); }} 
+                          className={`p-5 rounded-2xl font-black uppercase text-[10px] tracking-widest transition-all ${booking.slot === time ? 'bg-orange-600 border-orange-400 shadow-lg shadow-orange-500/20 text-white' : 'bg-slate-950 border border-white/10 text-slate-300'} ${isTaken ? 'opacity-20 cursor-not-allowed bg-red-900/20 grayscale border-red-500/20' : 'hover:border-orange-500 active:scale-95 shadow-lg'}`}
+                        >
+                          {isTaken ? "Ocupado" : time}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {step === 5 && (
+              <div className="p-10 space-y-8 text-center animate-in zoom-in-95">
+                 <div className="bg-slate-950 p-8 rounded-[2.5rem] border border-white/10 text-left space-y-5 shadow-2xl">
+                    <div className="flex justify-between border-b border-white/5 pb-3">
+                      <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">CLIENTE</span>
+                      <span className="font-black uppercase text-white tracking-widest text-xs">{booking.clientName}</span>
+                    </div>
+                    <div className="flex justify-between border-b border-white/5 pb-3">
+                      <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">VEHÍCULO</span>
+                      <span className="font-black uppercase text-blue-400 tracking-widest text-xs">{booking.carBrand} {booking.carModel}</span>
+                    </div>
+                    <div className="flex justify-between border-b border-white/5 pb-3">
+                      <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">SERVICIO</span>
+                      <span className="font-black uppercase text-slate-300 text-[10px]">{booking.service?.name} • {booking.tier?.name}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">AGENDA</span>
+                      <span className="font-black uppercase text-orange-500 tracking-widest text-xs">{booking.date} @ {booking.slot}</span>
+                    </div>
+                 </div>
+                 <button onClick={saveAppointment} disabled={loading} className="w-full bg-green-600 p-6 rounded-[2rem] font-black uppercase text-xs tracking-[0.4em] flex items-center justify-center gap-3 shadow-xl active:scale-95 transition-all shadow-green-500/20">
+                   {loading ? <Loader2 className="animate-spin" size={24}/> : <MessageSquare size={20}/>}
+                   Confirmar Solicitud
+                 </button>
+              </div>
+            )}
+
+            {step === 6 && (
+              <div className="p-12 text-center space-y-10 animate-in fade-in duration-700">
+                <div className="w-24 h-24 bg-green-600/10 rounded-full border-2 border-green-500/20 flex items-center justify-center mx-auto shadow-lg shadow-green-500/10">
+                   <CheckCircle size={60} className="text-green-500 animate-bounce"/>
+                </div>
+                <div>
+                  <h3 className="text-4xl font-black uppercase italic tracking-tighter text-white mb-4 leading-none">RECIBIDO</h3>
+                  <div className="inline-block px-6 py-3 bg-slate-950 rounded-2xl border-2 border-orange-500/30 text-orange-500 font-black tracking-[0.2em] text-lg">
+                    ID: {booking.id}
+                  </div>
+                  <p className="text-slate-500 text-[10px] font-black uppercase tracking-[0.3em] mt-6 leading-loose max-w-xs mx-auto">Guarda este código para consultar el estado y el tiempo restante de tu cita en el inicio.</p>
+                </div>
+                <button onClick={resetFlow} className="w-full bg-white/5 p-5 rounded-2xl border border-white/10 font-black uppercase text-[10px] tracking-widest hover:bg-white/10 transition-all active:scale-95 shadow-xl">Cerrar</button>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (view === 'admin-dash') {
+    return (
+      <div className="min-h-screen bg-slate-950 text-white p-6 font-sans relative">
+        <ConfirmModal />
+        <header className="flex flex-col md:flex-row justify-between items-center mb-10 max-w-7xl mx-auto gap-6">
+          <div className="flex items-center gap-4">
+            <img src={LOGO_URL} className="h-20 object-contain drop-shadow-[0_0_10px_rgba(59,130,246,0.5)]" />
+            <div className="h-12 w-[1px] bg-slate-800 hidden md:block" />
+            <div>
+              <h1 className="text-3xl font-black italic tracking-tighter text-blue-400 uppercase">Hub de Control</h1>
+              <p className="text-[10px] font-black uppercase tracking-[0.4em] text-slate-500">Agenda Técnica Sincronizada</p>
+            </div>
+          </div>
+          <div className="flex gap-3">
+             <button onClick={() => setView('landing')} className="bg-red-950/20 text-red-500 px-8 py-3 rounded-2xl text-[10px] font-black uppercase tracking-widest border border-red-500/20 hover:bg-red-600 hover:text-white transition-all shadow-xl active:scale-95">Cerrar Sesión</button>
+          </div>
+        </header>
+
+        {/* Dashboard Stats con Gráfico Visual */}
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-6 mb-10 max-w-7xl mx-auto">
+          <div className="bg-slate-900 p-8 rounded-[2.5rem] border border-white/5 shadow-xl">
+             <p className="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-2">Total Citas</p>
+             <h4 className="text-5xl font-black text-white tracking-tighter">{stats.total}</h4>
+          </div>
+          <div className="bg-slate-900 p-8 rounded-[2.5rem] border border-white/5 shadow-xl">
+             <p className="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-2">Últimos 7 días</p>
+             <h4 className="text-5xl font-black text-blue-500 tracking-tighter">{stats.week}</h4>
+          </div>
+          <div className="bg-slate-900 p-8 rounded-[2.5rem] border border-white/5 shadow-xl">
+             <p className="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-2">Últimos 30 días</p>
+             <h4 className="text-5xl font-black text-orange-500 tracking-tighter">{stats.month}</h4>
+          </div>
+          
+          <div className="bg-slate-900 p-8 rounded-[2.5rem] border border-white/5 shadow-xl overflow-hidden">
+             <p className="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-4">Mix de Trabajos</p>
+             <div className="space-y-4">
+               {Object.entries(stats.byService).map(([name, count]) => {
+                 const percentage = (count / stats.totalCitas) * 100;
+                 const barColor = name.includes('Pintura') ? 'bg-blue-500' : name.includes('Detailing') ? 'bg-orange-500' : 'bg-slate-500';
+                 return (
+                   <div key={name} className="space-y-1.5">
+                     <div className="flex justify-between items-center text-[9px] font-black uppercase tracking-tighter">
+                       <span className="text-slate-400">{name}</span>
+                       <span className="text-white">{count}</span>
+                     </div>
+                     <div className="h-2 w-full bg-slate-950 rounded-full overflow-hidden border border-white/5">
+                        <div 
+                          className={`h-full ${barColor} transition-all duration-1000 shadow-[0_0_10px_rgba(59,130,246,0.2)]`} 
+                          style={{ width: `${percentage}%` }} 
+                        />
+                     </div>
+                   </div>
+                 );
+               })}
+             </div>
+          </div>
+        </div>
+
+        <div className="bg-slate-900 rounded-[3.5rem] border border-white/10 overflow-hidden max-w-7xl mx-auto shadow-2xl relative mb-10">
+          <div className="p-8 border-b border-white/5 flex justify-between items-center bg-black/30">
+             <h3 className="font-black uppercase tracking-[0.4em] text-[10px] text-slate-400 flex items-center gap-3"><div className="w-2 h-2 bg-blue-500 rounded-full animate-pulse shadow-[0_0_8px_rgba(59,130,246,0.6)]" /> Monitor Técnico Live</h3>
+             <span className="text-[8px] font-black bg-blue-600 px-3 py-1.5 rounded-full text-white uppercase shadow-lg tracking-widest">Sincronizado</span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left">
+              <thead className="text-[10px] font-black text-slate-500 uppercase tracking-[0.3em] bg-black/40 border-b border-white/5">
+                <tr>
+                  <th className="p-10">CLIENTE / ID</th>
+                  <th className="p-10">VEHÍCULO / SERVICIO</th>
+                  <th className="p-10">AGENDA</th>
+                  <th className="p-10">STATUS</th>
+                  <th className="p-10 text-center">GESTIÓN TÉCNICA</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/5">
+                {appointments.length === 0 ? (
+                  <tr><td colSpan="5" className="p-40 text-center text-slate-700 font-black uppercase tracking-widest text-xs opacity-50 tracking-[0.5em] italic">Sin registros de entrada</td></tr>
+                ) : appointments.map(appt => (
+                  <tr key={appt.docId} className="hover:bg-white/[0.03] transition-all group">
+                    <td className="p-10">
+                      <div className="font-black text-sm text-white uppercase tracking-tight mb-1 group-hover:text-blue-400 transition-colors">{appt.clientName}</div>
+                      <div className="text-[10px] text-blue-500 font-black uppercase tracking-[0.2em] flex items-center gap-2">ID: {appt.id} <div className="h-1 w-1 bg-slate-800 rounded-full" /> {appt.clientPhone}</div>
+                    </td>
+                    <td className="p-10">
+                      <div className="text-[11px] font-black text-white uppercase tracking-wider mb-1">{appt.carBrand} {appt.carModel} <span className="text-slate-600 text-[10px]">({appt.carYear})</span></div>
+                      <div className="text-[9px] text-orange-500 uppercase font-black tracking-widest bg-orange-500/5 px-2 py-0.5 rounded border border-orange-500/10 inline-block font-mono">
+                        {appt.serviceName} • {appt.tierName}
+                      </div>
+                    </td>
+                    <td className="p-10 font-mono">
+                      <div className="text-[11px] font-black text-white tracking-widest">{appt.date}</div>
+                      <div className="text-[10px] text-slate-500 font-black uppercase mt-1 flex items-center gap-1"><Clock size={10}/> {appt.slot}</div>
+                    </td>
+                    <td className="p-10">
+                       <span className={`px-4 py-2 rounded-xl text-[8px] font-black uppercase tracking-widest border transition-all ${appt.status === 'ACEPTADA' ? 'bg-green-600 text-white border-green-500 shadow-lg shadow-green-500/20' : 'bg-orange-500/10 text-orange-500 border-orange-500/30'}`}>
+                         {appt.status}
+                       </span>
+                    </td>
+                    <td className="p-10">
+                       <div className="flex justify-center gap-3">
+                         <button 
+                          onClick={() => acceptAppointment(appt)} 
+                          className="p-3 bg-green-950/40 text-green-500 rounded-2xl border border-green-500/20 hover:bg-green-600 hover:text-white transition-all shadow-lg active:scale-90" 
+                          title="Confirmar Cita"
+                         >
+                           <Check size={18}/>
+                         </button>
+                         <button 
+                          onClick={() => sendReminder(appt)} 
+                          className="p-3 bg-blue-950/40 text-blue-400 rounded-2xl border border-blue-400/20 hover:bg-blue-600 hover:text-white transition-all shadow-lg active:scale-90" 
+                          title="Enviar Recordatorio"
+                         >
+                           <Bell size={18}/>
+                         </button>
+                         <button 
+                          onClick={() => cancelAppointmentAdmin(appt)} 
+                          className="p-3 bg-red-950/40 text-red-500 rounded-2xl border border-red-500/20 hover:bg-red-600 hover:text-white transition-all shadow-lg active:scale-90" 
+                          title="Cancelar y Notificar"
+                         >
+                           <Trash2 size={18}/>
+                         </button>
+                       </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (view === 'admin-login') {
+    return (
+      <div className="min-h-screen bg-slate-950 flex items-center justify-center p-6 font-sans text-white relative">
+        <div className="absolute inset-0 bg-blue-900/5 blur-[120px]" />
+        <div className="bg-slate-900 p-12 rounded-[3.5rem] border border-white/10 w-full max-w-sm space-y-10 shadow-2xl relative z-10 text-center">
+          <div className="flex flex-col items-center gap-6">
+             <img src={LOGO_URL} className="h-20 object-contain drop-shadow-[0_0_10px_rgba(255,255,255,0.1)]" />
+             <h3 className="font-black uppercase tracking-[0.4em] text-[10px] text-blue-500">Autenticación Técnica</h3>
+          </div>
+          <div className="space-y-6">
+            <div className="relative">
+              <Lock className="absolute left-5 top-1/2 -translate-y-1/2 text-slate-600" size={18} />
+              <input 
+                type="password" 
+                placeholder="PIN DE ACCESO"
+                value={adminPass}
+                onChange={(e) => setAdminPass(e.target.value)}
+                className="w-full bg-slate-950 border border-white/10 p-5 pl-14 rounded-2xl text-white outline-none focus:ring-2 focus:ring-blue-500 uppercase tracking-[0.3em] text-xs font-black shadow-inner"
+              />
+            </div>
+            {error && <p className="text-red-500 text-[10px] font-black uppercase tracking-widest animate-pulse">{error}</p>}
+            <button 
+              onClick={handleAdminLogin}
+              className="w-full bg-blue-600 hover:bg-blue-500 py-5 rounded-2xl font-black uppercase text-xs tracking-[0.2em] shadow-2xl active:scale-95 transition-all shadow-blue-600/20"
+            >
+              Entrar al Hub
+            </button>
+            <button onClick={resetFlow} className="w-full text-slate-600 text-[10px] font-black uppercase tracking-widest hover:text-white transition-colors">Volver al inicio</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return null;
+}
